@@ -84,24 +84,27 @@ To see help from the repository directory:
 
 ## SFTP
 
-The SFTP URL can specify the port and remote directory. Confirm the remote directory with the provider or list it with OpenSSH `sftp`. A browser URL may use a different path.
+The SFTP URL can specify the port. A browser project URL may have a different directory path from SFTP. For example, a URL ending in `/P2012555_12232026/` points to that directory at the SFTP server's root.
 
 ```bash
 sftp -P 2424 username@portal-us.medgenome.com
 ```
 
-Confirm the SSH host key against the provider's fingerprint before accepting it on first connection. Once the verified key is in `known_hosts`, exit the interactive session and run:
+Confirm the SSH host key against the provider's fingerprint before accepting it on first connection. Once the verified key is in `known_hosts`, exit the interactive session. Use a host-only URL with `--list` to inspect the account's login directory:
 
 ```bash
-read -r -s -p 'SFTP password: ' sftp_password
-printf '\n'
-DOWNLOAD_ROOT_DIR=./medgenome-data \
-  ./parallel_aria2 username "$sftp_password" \
-  'sftp://portal-us.medgenome.com:2424/REMOTE_DIRECTORY/' --parallel=4
-unset sftp_password
+./parallel_aria2 username --ask-password 'sftp://portal-us.medgenome.com:2424' --list
 ```
 
-Replace `REMOTE_DIRECTORY` with the path shown by SFTP. For a relative path under the account's home directory, use `/~/REMOTE_DIRECTORY/`. A host-only URL starts in the account's remote login directory.
+If the listing shows your project folder, use its exact name as `--remote-dir`:
+
+```bash
+DOWNLOAD_ROOT_DIR=./medgenome-data \
+  ./parallel_aria2 username --ask-password 'sftp://portal-us.medgenome.com:2424' \
+  --remote-dir='P2012555_12232026' --parallel=4
+```
+
+`--remote-dir` accepts a path relative to the login directory, such as `projects/P2012555_12232026`, or an absolute SFTP path starting with `/`. If the login directory already contains the project files, omit `--remote-dir` to mirror that directory. Add `--list` to inspect a selected directory before downloading. You can also pass a password as the second argument for scripted transfers.
 
 SFTP mirrors the contents into `DOWNLOAD_ROOT_DIR`, preserves subdirectories, and can resume partial files on rerun. `--parallel=N` defaults to four concurrent file transfers. `DOWNLOAD_LIST_FILE` and aria2 flags apply only to HTTP and HTTPS.
 
