@@ -1,9 +1,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 # parallel_aria2
 
-`parallel_aria2` is a small command-line helper that **enables `aria2c` to download every file under a browsable HTTP/HTTPS URL tree** without you having to manually build a URL list first.
+`parallel_aria2` downloads directory trees in parallel over **HTTP, HTTPS, or SFTP**. HTTP and HTTPS use Wget to discover links and aria2 to download them. SFTP uses lftp to mirror the directory directly over SSH.
 
-It works by:
+For HTTP and HTTPS, it works by:
 
 1. Crawling the remote directory with `wget` in spider mode.
 2. Automatically generating an `aria2c` input file from the discovered URLs.
@@ -15,10 +15,12 @@ It works by:
 ## Features
 
 - Turn a directory-style HTTP/HTTPS URL into a full `aria2c` download job.
+- Mirror SFTP directories recursively over a standard or custom SSH port.
+- Supply a custom PEM CA bundle for HTTPS certificate validation.
 - Automatically discover all files reachable via `wget` recursion.
 - Preserve the remote subdirectory structure under a local download root.
 - Supports both HTTP Basic Authentication and anonymous (no-auth) access.
-- Any extra CLI arguments after the URL are passed directly to `aria2c`.
+- For HTTP and HTTPS, extra CLI arguments after the URL are passed to `aria2c`.
 - Simple, self-contained Bash script with built-in `--help`.
 
 ---
@@ -27,14 +29,16 @@ It works by:
 
 - Unix-like environment (Linux, macOS, WSL, etc.)
 - Bash
-- [`wget`](https://www.gnu.org/software/wget/)
-- [`aria2c`](https://aria2.github.io/)
+- HTTP and HTTPS require [`wget`](https://www.gnu.org/software/wget/) and [`aria2c`](https://aria2.github.io/).
+- SFTP requires [`lftp`](https://lftp.yar.ru/) and OpenSSH (`ssh`). On Ubuntu, install them with `sudo apt install lftp openssh-client`.
 
-Check that both tools are installed and available in your `PATH`:
+Check the tools for your protocol are available in your `PATH`:
 
 ```bash
 wget --version
 aria2c --version
+lftp --version
+ssh -V
 ```
 
 ---
@@ -70,10 +74,44 @@ parallel_aria2 <username> <password> <URL> [aria2c-extra-args...]
 - `URL` – Root HTTP/HTTPS URL to crawl (directory/folder listing).
 - `aria2c-extra-args` – Any additional options you want to pass directly to `aria2c`.
 
-To see help:
+To see help from the repository directory:
 
 ```bash
-parallel_aria2 --help
+./parallel_aria2 --help
+```
+
+---
+
+## SFTP
+
+The SFTP URL can specify the port and remote directory. Confirm the remote directory with the provider or list it with OpenSSH `sftp`. A browser URL may use a different path.
+
+```bash
+sftp -P 2424 username@portal-us.medgenome.com
+```
+
+Confirm the SSH host key against the provider's fingerprint before accepting it on first connection. Once the verified key is in `known_hosts`, exit the interactive session and run:
+
+```bash
+read -r -s -p 'SFTP password: ' sftp_password
+printf '\n'
+DOWNLOAD_ROOT_DIR=./medgenome-data \
+  ./parallel_aria2 username "$sftp_password" \
+  'sftp://portal-us.medgenome.com:2424/REMOTE_DIRECTORY/' --parallel=4
+unset sftp_password
+```
+
+Replace `REMOTE_DIRECTORY` with the path shown by SFTP. For a relative path under the account's home directory, use `/~/REMOTE_DIRECTORY/`. A host-only URL starts in the account's remote login directory.
+
+SFTP mirrors the contents into `DOWNLOAD_ROOT_DIR`, preserves subdirectories, and can resume partial files on rerun. `--parallel=N` defaults to four concurrent file transfers. `DOWNLOAD_LIST_FILE` and aria2 flags apply only to HTTP and HTTPS.
+
+## HTTPS with a custom CA bundle
+
+Use `--ca-certificate=FILE` after the URL to supply a PEM CA bundle for both Wget and aria2. The bundle applies to this invocation and both clients verify the server certificate. For an incomplete public certificate chain, build a bundle from your system CA bundle and the missing intermediate obtained directly from the issuing CA.
+
+```bash
+./parallel_aria2 username "$https_password" 'https://example.com/data/' \
+  --ca-certificate=/path/to/ca-bundle.pem
 ```
 
 ---
