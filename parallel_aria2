@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 
 # parallel_aria2
-# Enable aria2c to download all files under a browsable HTTP/HTTPS URL
-# without manually creating a URL list first.
+# Download directory trees over HTTP/HTTPS with wget and aria2c or SFTP with lftp.
 #
 # It:
 #   1. Crawls the URL tree with wget (spider mode).
@@ -15,7 +14,8 @@ show_help() {
 parallel_aria2
 
 Usage:
-  $(basename "$0") <username> <password> <URL> [aria2c-extra-args...]
+  $(basename "$0") <username> <password> <HTTP(S)-URL> [aria2c-extra-args...]
+  $(basename "$0") <username> <password> <SFTP-URL> [--parallel=N]
 
 Description:
   Enable aria2c to download every file under a browsable HTTP/HTTPS URL tree
@@ -27,16 +27,21 @@ Description:
     - Preserves the remote folder structure locally by using per-URL dir hints.
     - Invokes aria2c for fast parallel downloads.
 
+  For SFTP, lftp mirrors the directory recursively and resumes partial files.
+  First verify the SSH host key with your provider and add it to known_hosts.
+
 Positional arguments:
-  username              HTTP basic auth username
-  password              HTTP basic auth password
-  URL                   Root HTTP/HTTPS URL to crawl (directory/folder)
+  username              HTTP basic auth or SFTP username
+  password              HTTP basic auth or SFTP password
+  URL                   HTTP/HTTPS or SFTP directory URL, with optional port
 
 Additional arguments:
-  Any arguments after <URL> are passed directly to aria2c.
+  HTTP/HTTPS arguments after the URL are passed to aria2c.
+  --ca-certificate=FILE  HTTPS PEM CA bundle used by wget and aria2c.
+  --parallel=N           SFTP concurrent file transfers (default: 4).
 
 Environment variables:
-  DOWNLOAD_LIST_FILE    Name/path of the aria2c input file.
+  DOWNLOAD_LIST_FILE    Name/path of the HTTP/HTTPS aria2c input file.
                         Default: downloadlist.txt
 
   DOWNLOAD_ROOT_DIR     Local root directory where the remote folder
@@ -85,6 +90,73 @@ password="$2"
 URL="$3"
 shift 3   # Remaining args are passed to aria2c
 extra_aria_args=("$@")
+download_root="${DOWNLOAD_ROOT_DIR:-.}"
+
+quote_lftp_arg() {
+    local value="$1"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    printf '"%s"' "$value"
+}
+
+download_sftp() (
+    local parallel=4 host_part username_arg url_arg
+    if [ "$#" -gt 0 ]; then
+        if [ "$#" -ne 1 ] || [[ ! "$1" =~ ^--parallel=[1-9][0-9]*$ ]]; then
+            echo 'Error: SFTP accepts only --parallel=N, where N is a positive integer.' >&2
+            exit 1
+        fi
+        parallel="${1#*=}"
+    fi
+
+    host_part="${URL#sftp://}"
+    host_part="${host_part%%/*}"
+    if [[ -z "$host_part" || "$host_part" == -* || "$host_part" == *@* || "$URL$username" == *$'\n'* ||
+          "$URL$username" == *$'\r'* ]]; then
+        echo 'Error: use sftp://host[:port][/directory/] and supply the credentials separately.' >&2
+        exit 1
+    fi
+
+    if ! command -v lftp >/dev/null 2>&1 || ! command -v ssh >/dev/null 2>&1; then
+        echo 'Error: SFTP requires both lftp and ssh in PATH.' >&2
+        exit 1
+    fi
+    mkdir -p -- "$download_root" && cd -- "$download_root" || exit 1
+
+    username_arg="$(quote_lftp_arg "$username")"
+    url_arg="$(quote_lftp_arg "$URL")"
+    LFTP_PASSWORD="$password" lftp --norc -c "
+        set cmd:fail-exit yes;
+        set net:max-retries 3;
+        set sftp:auto-confirm no;
+        set sftp:connect-program 'ssh -a -x -o StrictHostKeyChecking=yes';
+        open -B --user $username_arg --env-password -- $url_arg;
+        mirror --continue --verbose --parallel=$parallel . .;
+        exit"
+)
+
+case "$URL" in
+    sftp://*) download_sftp "$@"; exit $? ;;
+    http://*|https://*) ;;
+    *) echo 'Error: expected an http://, https://, or sftp:// URL.' >&2; exit 1 ;;
+esac
+
+wget_tls=()
+aria_tls=()
+for arg in "${extra_aria_args[@]}"; do
+    case "$arg" in
+        --ca-certificate=*)
+            ca_file="${arg#*=}"
+            if [[ "$URL" != https://* || ! -f "$ca_file" || ! -r "$ca_file" ]]; then
+                echo 'Error: --ca-certificate requires an HTTPS URL and a readable PEM bundle.' >&2
+                exit 1
+            fi
+            wget_tls=("--ca-certificate=$ca_file" --execute=check_certificate=on)
+            aria_tls=(--check-certificate=true)
+            ;;
+    esac
+done
+
 
 # Decide whether to use HTTP auth
 # Convention: username="-" and password="-" means "no auth"
@@ -98,7 +170,6 @@ fi
 
 # Files and directories
 download_list="${DOWNLOAD_LIST_FILE:-downloadlist.txt}"
-download_root="${DOWNLOAD_ROOT_DIR:-.}"
 
 # Dependency checks
 for cmd in wget aria2c; do
@@ -134,23 +205,35 @@ case "$base_path" in
     *) base_path="$base_path/";;
 esac
 
-# Temporary file to hold raw URLs from wget
-tmp_urls="$(mktemp -t parallel_aria2_urls.XXXXXX)"
+# Capture Wget's status before extracting URLs so TLS failures stay visible.
+scratch_dir="$(mktemp -d -t parallel_aria2.XXXXXX)" || exit 1
+trap 'rm -rf -- "$scratch_dir"' EXIT
+tmp_urls="$scratch_dir/urls"
 
-# Crawl with wget in spider mode and collect URLs
-wget \
+LC_ALL=C wget \
   "${wget_auth[@]}" \
+  "${wget_tls[@]}" \
+  --verbose \
   -r -np -nH --cut-dirs=1 \
   --reject "index.html*" \
   --spider \
-  "$URL" 2>&1 \
-| awk '/^--/ {print $3}' \
-| grep -E '^https?://' \
-> "$tmp_urls"
+  "$URL" > "$scratch_dir/wget.log" 2>&1
+wget_status=$?
+
+if [ "$wget_status" -eq 5 ]; then
+    echo 'Error: wget could not verify the HTTPS certificate. Supply a trusted PEM bundle with --ca-certificate=FILE.' >&2
+    exit 1
+fi
+
+authority="${URL#*://}"
+origin="${URL%%://*}://${authority%%/*}"
+# Wget may probe the origin's robots.txt while crawling a subdirectory.
+awk -v robots="$origin/robots.txt" -v start="$URL" '
+    /^--/ && $3 ~ /^https?:\/\// && ($3 != robots || start == robots) {print $3}
+' "$scratch_dir/wget.log" > "$tmp_urls"
 
 if [ ! -s "$tmp_urls" ]; then
-    echo "Error: no URLs were discovered. Check your URL, credentials, or wget options." >&2
-    rm -f "$tmp_urls"
+    echo "Error: no URLs were discovered (wget exit status $wget_status). Check your URL, credentials, or wget options." >&2
     exit 1
 fi
 
@@ -194,8 +277,6 @@ while IFS= read -r url; do
 
 done < "$tmp_urls"
 
-rm -f "$tmp_urls"
-
 if [ ! -s "$download_list" ]; then
     echo "Error: aria2c input file '$download_list' is empty after processing URLs." >&2
     exit 1
@@ -209,4 +290,5 @@ aria2c \
   "${aria_auth[@]}" \
   -V \
   -i "$download_list" \
-  "${extra_aria_args[@]}"
+  "${extra_aria_args[@]}" \
+  "${aria_tls[@]}"
