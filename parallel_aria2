@@ -15,7 +15,7 @@ parallel_aria2
 
 Usage:
   $(basename "$0") <username> <password> <HTTP(S)-URL> [aria2c-extra-args...]
-  $(basename "$0") <username> <password> <SFTP-URL> [--parallel=N]
+  $(basename "$0") <username> <password|--ask-password> <SFTP-URL> [SFTP-options...]
 
 Description:
   Enable aria2c to download every file under a browsable HTTP/HTTPS URL tree
@@ -39,6 +39,9 @@ Additional arguments:
   HTTP/HTTPS arguments after the URL are passed to aria2c.
   --ca-certificate=FILE  HTTPS PEM CA bundle used by wget and aria2c.
   --parallel=N           SFTP concurrent file transfers (default: 4).
+  --remote-dir=PATH      SFTP directory, relative to login or absolute with /.
+                         Use with a host-only SFTP URL.
+  --list                 List the selected SFTP directory without downloading.
 
 Environment variables:
   DOWNLOAD_LIST_FILE    Name/path of the HTTP/HTTPS aria2c input file.
@@ -100,14 +103,30 @@ quote_lftp_arg() {
 }
 
 download_sftp() (
-    local parallel=4 host_part username_arg url_arg
-    if [ "$#" -gt 0 ]; then
-        if [ "$#" -ne 1 ] || [[ ! "$1" =~ ^--parallel=[1-9][0-9]*$ ]]; then
-            echo 'Error: SFTP accepts only --parallel=N, where N is a positive integer.' >&2
-            exit 1
-        fi
-        parallel="${1#*=}"
-    fi
+    local parallel=4 remote_dir='' list_only=false
+    local arg host_part site username_arg url_arg operation change_directory='' status
+    local missing_tools=() ubuntu_packages=()
+
+    for arg in "$@"; do
+        case "$arg" in
+            --parallel=*)
+                parallel="${arg#*=}"
+                if [[ ! "$parallel" =~ ^[1-9][0-9]*$ ]]; then
+                    echo 'Error: --parallel expects a positive integer.' >&2
+                    exit 1
+                fi
+                ;;
+            --remote-dir=*)
+                remote_dir="${arg#*=}"
+                if [[ -z "$remote_dir" || "$remote_dir" == *$'\n'* || "$remote_dir" == *$'\r'* ]]; then
+                    echo 'Error: --remote-dir expects a nonempty remote directory path on one line.' >&2
+                    exit 1
+                fi
+                ;;
+            --list) list_only=true ;;
+            *) printf 'Error: unsupported SFTP option %s. See --help.\n' "$arg" >&2; exit 1 ;;
+        esac
+    done
 
     host_part="${URL#sftp://}"
     host_part="${host_part%%/*}"
@@ -117,22 +136,64 @@ download_sftp() (
         exit 1
     fi
 
-    if ! command -v lftp >/dev/null 2>&1 || ! command -v ssh >/dev/null 2>&1; then
-        echo 'Error: SFTP requires both lftp and ssh in PATH.' >&2
+    site="sftp://$host_part"
+    if [ -n "$remote_dir" ] && [ "$URL" != "$site" ] && [ "$URL" != "$site/" ]; then
+        echo 'Error: use --remote-dir with a host-only SFTP URL, for example sftp://host:2424.' >&2
         exit 1
     fi
-    mkdir -p -- "$download_root" && cd -- "$download_root" || exit 1
+
+    if ! command -v lftp >/dev/null 2>&1; then
+        missing_tools+=(lftp)
+        ubuntu_packages+=(lftp)
+    fi
+    if ! command -v ssh >/dev/null 2>&1; then
+        missing_tools+=(ssh)
+        ubuntu_packages+=(openssh-client)
+    fi
+    if [ "${#missing_tools[@]}" -gt 0 ]; then
+        printf 'Error: missing SFTP command(s) in PATH: %s\n' "${missing_tools[*]}" >&2
+        printf 'Install on Ubuntu or Debian: sudo apt install %s\n' "${ubuntu_packages[*]}" >&2
+        exit 1
+    fi
+
+    if [ "$password" = '--ask-password' ]; then
+        if ! IFS= read -r -s -p 'SFTP password: ' password </dev/tty; then
+            echo 'Error: could not read the SFTP password. Run with an interactive terminal.' >&2
+            exit 1
+        fi
+        printf '\n' >&2
+    fi
+
+    if $list_only; then
+        operation='pwd; cls -la'
+    else
+        mkdir -p -- "$download_root" && cd -- "$download_root" || exit 1
+        operation="mirror --continue --verbose --parallel=$parallel . ."
+    fi
 
     username_arg="$(quote_lftp_arg "$username")"
     url_arg="$(quote_lftp_arg "$URL")"
+    if [ -n "$remote_dir" ]; then
+        url_arg="$(quote_lftp_arg "$site")"
+        if [[ "$remote_dir" != /* ]]; then
+            remote_dir="./$remote_dir"
+        fi
+        change_directory="cd $(quote_lftp_arg "$remote_dir");"
+    fi
     LFTP_PASSWORD="$password" lftp --norc -c "
         set cmd:fail-exit yes;
         set net:max-retries 3;
         set sftp:auto-confirm no;
         set sftp:connect-program 'ssh -a -x -o StrictHostKeyChecking=yes';
         open -B --user $username_arg --env-password -- $url_arg;
-        mirror --continue --verbose --parallel=$parallel . .;
+        $change_directory
+        $operation;
         exit"
+    status=$?
+    if [ "$status" -ne 0 ] && { [ -n "$remote_dir" ] || [ "$URL" != "$site" ]; }; then
+        printf 'To check the remote path, use %s with --list. Use --remote-dir=NAME for a folder under the SFTP login directory.\n' "$site" >&2
+    fi
+    exit "$status"
 )
 
 case "$URL" in
