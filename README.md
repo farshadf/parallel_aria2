@@ -44,7 +44,7 @@ aria2c --version
 Clone the repository and make the script executable:
 
 ```bash
-git clone https://github.com/<your-username>/parallel_aria2.git
+git clone https://github.com/farshadf/parallel_aria2.git
 cd parallel_aria2
 chmod +x parallel_aria2
 ```
